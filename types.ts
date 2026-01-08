@@ -137,9 +137,17 @@ export interface WorldBook {
     title: string;
     content: string;
     tags?: string[];
+    position?: 'front' | 'back'; // New: Context injection position
 }
 
 // --- Novel Reader Types ---
+export interface NovelBookmark {
+    chunkIndex: number;
+    lineIndex: number; // The paragraph index within the chunk
+    textSnippet: string; // Used to double check
+    timestamp: number;
+}
+
 export interface Novel {
     id: string;
     title: string;
@@ -151,6 +159,7 @@ export interface Novel {
     fontSize?: number;
     lastRead: number;
     companionId?: string; // New: Selected Shimeji Companion ID
+    bookmark?: NovelBookmark; // New: Manual Save Point (Star)
 }
 
 export interface InteractConfig {

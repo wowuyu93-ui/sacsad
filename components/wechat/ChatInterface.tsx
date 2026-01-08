@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useRef, Dispatch, SetStateAction, useMemo } from 'react';
 import { Character, Message, AppSettings, Moment, Scenario, MemoryCard, StyleConfig, StylePreset, WorldBook } from '../../types';
 import { generateChatCompletion, interpolatePrompt } from '../../services/aiService';
-import { ARCHIVIST_PROMPT, FUSE_PROMPT, DEFAULT_OS_PROMPT, OFFLINE_LOADING_COLORS, DEFAULT_OFFLINE_PROMPT, PRESET_STYLES, DEFAULT_STYLE_CONFIG, CSS_PRESETS, NARRATOR_INSTRUCTION } from '../../constants';
+import { ARCHIVIST_PROMPT, FUSE_PROMPT, DEFAULT_OS_PROMPT, OFFLINE_LOADING_COLORS, DEFAULT_OFFLINE_PROMPT, PRESET_STYLES, DEFAULT_STYLE_CONFIG, CSS_PRESETS, NARRATOR_INSTRUCTION, DEFAULT_SYSTEM_PROMPT, TAIL_ENFORCEMENT_PROMPT, TAIL_RULES_CONFIG } from '../../constants';
 
 interface ChatInterfaceProps {
   character: Character;
@@ -208,6 +208,10 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
   const [editContent, setEditContent] = useState('');
   const [quotingMsg, setQuotingMsg] = useState<Message | null>(null);
   
+  // Debug Log State
+  const [showDebugLog, setShowDebugLog] = useState(false);
+  const [debugLogContent, setDebugLogContent] = useState('');
+
   // Visual Builder State
   const [visualConfig, setVisualConfig] = useState({
       headerBg: 'rgba(237, 237, 237, 0.8)',
@@ -536,7 +540,8 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
     if (getReply) {
       setIsTyping(true);
       setGlobalGenerating(true); 
-      try { await fetchAIReply(updatedCharForAI); } catch (e) { console.error(e); setIsTyping(false); setGlobalGenerating(false); }
+      // Pass contentToSend so we can inject it into the time signal even if state is cleared
+      try { await fetchAIReply(updatedCharForAI, contentToSend); } catch (e) { console.error(e); setIsTyping(false); setGlobalGenerating(false); }
     }
   };
 
@@ -649,7 +654,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
       return { messages, retracts, transferAction, moments };
   };
 
-  const fetchAIReply = async (currentChar: Character) => {
+  const fetchAIReply = async (currentChar: Character, lastUserContent: string) => {
     // ... (Same logic as before, abbreviated for brevity)
     const isOffline = viewMode === 'offline';
     const isTheater = viewMode === 'theater_room';
@@ -669,22 +674,57 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
     // Make sure user description and gender is VERY explicit
     const personaInjection = currentUserDesc ? `\n[CRITICAL USER IDENTITY]\nUser Name: ${currentUserName}\nUser Gender/Appearance/Persona: "${currentUserDesc}"\nINSTRUCTION: You MUST recognize the user's gender and appearance from the description above. Do not assume otherwise.` : '';
     
-    // Force AI Personality Override
-    const aiPersonaInjection = `\n[CRITICAL AI PERSONA OVERRIDE]\nName: ${currentChar.name}\nCore Personality & Gender: ${currentChar.personality}\nINSTRUCTION: Act strictly according to the personality above. Do not drift.`
+    // Force AI Personality Override (Keep it short, as full rules are at TAIL now)
+    const aiPersonaInjection = `\n[AI ROLE INIT]\nName: ${currentChar.name}\nBase Personality: ${currentChar.personality}`;
 
-    // --- 🌍 WORLD BOOK INJECTION ---
-    let worldBookContext = '';
+    // --- MOMENTS MEMORY INJECTION ---
+    let momentsContext = "";
+    if (!useNovelLogic) { // Only relevant for online/chat mode
+        // 1. Gather recent moments (User + Character)
+        const recentMoments = [
+            ...(settings.globalPersona.moments || []).map(m => ({ ...m, authorName: currentUserName })),
+            ...(currentChar.moments || []).map(m => ({ ...m, authorName: currentChar.remark }))
+        ].sort((a, b) => b.timestamp - a.timestamp).slice(0, 5); // Last 5 moments
+
+        if (recentMoments.length > 0) {
+            momentsContext = "\n\n[朋友圈记忆 / Social Media Context]\n";
+            recentMoments.forEach(m => {
+                const comments = m.comments.map(c => `  - ${c.authorName}: ${c.content}`).join("\n");
+                const content = m.content || (m.images ? "[分享图片]" : "[空]");
+                momentsContext += `[${m.authorName} 的朋友圈]: "${content}"\n${comments ? "  (评论区):\n" + comments : ""}\n`;
+            });
+            momentsContext += "----------------------\n";
+        }
+    }
+
+    // --- 🌍 WORLD BOOK INJECTION (Revised Front/Back Logic) ---
+    // "Front" (UI) = Closest to AI = Last Message (Tail)
+    // "Back" (UI) = Farthest from AI = First Message (Head)
+    let worldBookContextTail = ''; // Was 'Front' in UI
+    let worldBookContextHead = ''; // Was 'Back' in UI
+    
     if (currentChar.worldBookIds && currentChar.worldBookIds.length > 0) {
         const activeBooks = worldBooks.filter(wb => currentChar.worldBookIds?.includes(wb.id));
-        if (activeBooks.length > 0) {
-            worldBookContext = `\n\n**【世界书 / 世界观设定 (World Lore)】**\n请务必遵守以下世界规则和设定：\n` + 
-            activeBooks.map(wb => `--- [${wb.title}] ---\n${wb.content}`).join('\n\n') + `\n----------------------\n`;
+        
+        // UI: "前置" (Front) -> Logic: Closest -> Tail
+        const booksForTail = activeBooks.filter(wb => !wb.position || wb.position === 'front');
+        
+        // UI: "后置" (Back) -> Logic: Farthest -> Head
+        const booksForHead = activeBooks.filter(wb => wb.position === 'back');
+
+        if (booksForHead.length > 0) {
+            worldBookContextHead = `\n\n**【世界书 (背景设定)】**\n` + 
+            booksForHead.map(wb => `--- [${wb.title}] ---\n${wb.content}`).join('\n\n') + `\n----------------------\n`;
+        }
+        if (booksForTail.length > 0) {
+            worldBookContextTail = `\n\n**【世界书 (重要规则/破限)】**\n` + 
+            booksForTail.map(wb => `--- [${wb.title}] ---\n${wb.content}`).join('\n\n') + `\n----------------------\n`;
         }
     }
 
     // 🐩 Real Time Injection (Enhanced)
     const now = new Date();
-    const timeString = now.toLocaleString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'long' });
+    const timeString = now.toLocaleString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', weekday: 'long' });
     const currentHour = now.getHours();
     
     // Determine broad time of day for context
@@ -694,18 +734,12 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
     else if (currentHour >= 18 && currentHour < 22) timeContext = "Evening/晚上";
     else timeContext = "Late Night/深夜";
 
-    const timeInjection = currentChar.realTimeMode ? 
-        `\n[SYSTEM TIME SIGNAL]\n` +
-        `Current Real-World Time: ${timeString} (${timeContext})\n` +
-        `INSTRUCTION: You are STRICTLY aware of this real-world time. \n` +
-        `If the user's action contradicts the current time (e.g., sleeping at noon, eating breakfast at midnight, going out late at night), you MUST react with surprise, concern, or confusion in your reply.\n` +
-        `Do not ignore the time context.` 
-        : '';
-
     let fullSystemPrompt = '';
     
     if (isTheater && currentScenario) {
-        fullSystemPrompt = `[THEATER MODE: ${currentScenario.title}]\n${currentScenario.systemPrompt}\n\n${aiPersonaInjection}\n${personaInjection}\n${worldBookContext}`;
+        // Theater: Head World Books go to top
+        fullSystemPrompt = `[THEATER MODE: ${currentScenario.title}]\n${currentScenario.systemPrompt}\n\n${aiPersonaInjection}\n${personaInjection}\n${worldBookContextHead}`; 
+        
         if (currentScenario.isConnected) fullSystemPrompt += `\n\n[注意：本剧场与主线记忆互通]\n${memoryInjection}\n${mainContext}`;
         else fullSystemPrompt += `\n\n[注意：本剧场为独立平行宇宙]\n${scenarioContext}`;
         
@@ -716,88 +750,135 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
         fullSystemPrompt = interpolatePrompt(currentChar.offlineConfig.systemPrompt, {
             ai_name: currentChar.name, user_mask_name: currentUserName, user_mask_description: currentUserDesc || '无详细描述', style: currentChar.offlineConfig.style, word_count: currentChar.offlineConfig.wordCount.toString()
         });
-        fullSystemPrompt += `\n${aiPersonaInjection}\n${personaInjection}\n${worldBookContext}\n${memoryInjection}\n${mainContext}`;
+        // Offline: Head World Books go to top
+        fullSystemPrompt += `\n${aiPersonaInjection}\n${personaInjection}\n${worldBookContextHead}\n${memoryInjection}\n${mainContext}`;
     } else {
-        let promptTemplate = currentChar.systemPrompt;
+        // --- ONLINE MODE (WeChat) ---
+        // HEAD PROMPT (Farthest from AI)
+        // 1. Basic System Init
+        // 2. Head World Books (Background)
+        // 3. Memories / Context
+        // 4. Moments Context (Social Memory) - NEW!
+        // Use Character's custom system prompt if available, otherwise default.
+        let promptTemplate = currentChar.systemPrompt || DEFAULT_SYSTEM_PROMPT; 
+        
+        // Ensure explicit persona/context is injected
         if (currentChar.showOS && currentChar.osSystemPrompt) promptTemplate += `\n\n${currentChar.osSystemPrompt}`;
-        // ** Inject Narrator Instruction if Enabled **
         if (currentChar.enableNarrator) promptTemplate += `\n\n${NARRATOR_INSTRUCTION}`;
         
-        fullSystemPrompt = `${interpolatePrompt(promptTemplate, { ai_name: currentChar.name, user_mask_name: currentUserName, user_mask_description: currentUserDesc || '无详细描述', personality: currentChar.personality })}${timeInjection}\n${aiPersonaInjection}\n${personaInjection}\n${worldBookContext}\n\n${memoryInjection}\n${mainContext}`;
+        // ADD MOMENTS CONTEXT HERE
+        fullSystemPrompt = `${interpolatePrompt(promptTemplate, { ai_name: currentChar.name })}\n${aiPersonaInjection}\n${personaInjection}\n${worldBookContextHead}\n\n${memoryInjection}\n${mainContext}\n${momentsContext}`;
     }
 
     const historyCount = currentChar.historyCount || 20;
     let history: any[] = [];
     
     if (isTheater && currentScenario) {
-        // Theater always reads from its own history for flow, even if "connected"
         history = (currentScenario.messages || []).slice(-historyCount);
     } else { 
-        // Online and Offline share the main history pool
         history = currentChar.messages.slice(-historyCount); 
     }
 
-    // IMPORTANT: Include hidden messages (system instructions) in history context
-    // FIX MODE CONFUSION: Tag explicit modes
     const processedHistory = history.map(m => {
-        // Pass role 'system' if it's a hidden instruction or explicit system message
         if (m.role === 'system') return { role: 'system', content: m.content };
         
         let finalContent = m.content;
-        if (m.msgType === 'image' && m.content.startsWith('data:image')) { finalContent = '[用户发送了一张图片]'; } 
+        
+        // FIX: Don't replace image with text placeholder. Pass the base64 string directly.
+        // The aiService will handle converting it to inlineData.
+        if (m.msgType === 'image' && m.content.startsWith('data:image')) { 
+            // Keep the base64 string
+            finalContent = m.content; 
+        } 
         else if (m.msgType === 'transfer') { const statusStr = m.meta?.status ? `(状态:${m.meta.status})` : ''; finalContent = `[转账: ${m.meta?.amount}元${statusStr}] ${m.content}`; } 
         else if (m.msgType === 'location') { finalContent = `[位置: ${m.content}]`; } 
         else if (m.msgType === 'voice') { finalContent = `[语音消息: ${m.meta?.textContent || '...'}]`; }
         else if (m.msgType === 'narrator') { finalContent = `[NARRATOR: ${m.content}]`; } 
+        
         if (m.quote) finalContent = `> 引用回复 "${m.quote.name}": ${m.quote.content}\n\n${finalContent}`;
         if (m.isRecalled) finalContent = "[该消息已撤回]"; 
-        
-        // Include hidden instructions as system messages
         if (m.isHidden) return { role: 'system', content: m.content };
 
-        // --- EXPLICIT MODE TAGGING ---
         let modeTag = '';
         if (m.mode === 'offline') modeTag = `(当前状态: 线下见面/PHYSICAL) `;
         else if (m.mode === 'theater') modeTag = `(当前状态: 剧场/NOVEL) `;
-        else if (m.mode === 'interact') modeTag = `(当前状态: 互动阅读/INTERACT) `; // NEW
+        else if (m.mode === 'interact') modeTag = `(当前状态: 互动阅读/INTERACT) `;
         else modeTag = `(当前状态: 微信网聊/ONLINE) `;
 
         return { 
             role: m.role, 
-            content: modeTag + (m.role === 'model' ? (m.osContent ? `[INNER:${m.osContent}] ${finalContent}` : finalContent) : finalContent) 
+            content: (m.msgType === 'image' && m.content.startsWith('data:image')) 
+                ? finalContent // Send image as-is (no modeTag for image part logic in aiService to keep it clean)
+                : modeTag + (m.role === 'model' ? (m.osContent ? `[INNER:${m.osContent}] ${finalContent}` : finalContent) : finalContent) 
         };
     });
 
-    // Check last user message for transfer
     const targetMsgs = (isTheater && currentScenario) ? currentScenario.messages : currentChar.messages;
     const pendingTransfer = [...(targetMsgs || [])].reverse().find(m => m.role === 'user' && m.msgType === 'transfer' && (!m.meta?.status || m.meta.status === 'pending'));
 
     let tailInjection = null;
     
-    if (useNovelLogic) {
-        // Novel/Offline/Theater Logic
-        // FIX: Balance Dialogue and Actions
-        // UPDATE 2: Add Bracket Instruction for Offline Mode
-        tailInjection = { role: 'system', content: `[SYSTEM REMINDER: OFFLINE MODE]\nFormat: Novel/Script style.\nRequirement: Mix dialogue and action descriptions naturally.\n[INSTRUCTION]: Wrap all spoken dialogue in [ ] brackets.\nIMPORTANT: Do NOT output the "(当前状态:...)" tag in your response.` }; 
-    } else {
-        // Chat/Online Logic
-        // UPDATE 2: Add Bracket Instruction for Online Mode
-        tailInjection = { role: 'system', content: `[SYSTEM FORCE: CHAT/MESSENGER MODE ACTIVE]\n[SYSTEM ALERT: IGNORE PREVIOUS NOVEL FORMAT]\n当前场景：手机聊天界面。\n强制要求：\n1. 严禁描写任何动作、神态、环境（如“笑了笑”、“拿起手机”等）。\n2. 仅输出气泡对话内容。\n3. 使用短句，口语化。\n4. [INSTRUCTION]: Wrap all spoken dialogue in < > brackets.\n5. 忽略之前可能存在的线下/剧场模式的描写惯性，立刻回到网聊状态。\n6. 不要输出任何 *斜体* 或 (括号) 里的动作描写。\n7. 严禁使用 [IMAGE] 发表情包，请用 emoji 代替。\n8. 如果需要发送多条消息，请务必使用 ||| 进行分隔。\n${currentChar.enableNarrator ? '9. 必须使用 [NARRATOR:...] 标签来描写动作/神态，这非常重要。' : ''}` }; 
-    }
+    // --- CONSTRUCT FINAL MESSAGE STACK ---
+    // [0]: Head (System + Back WorldBooks + Memories + Moments)
+    // [1..N]: History
+    // [N+1]: Tail (Front WorldBooks + Rules + Enforcement)
     
     const apiMessages = [ { role: 'system', content: fullSystemPrompt }, ...processedHistory ];
-    if (tailInjection) apiMessages.push(tailInjection);
-    if (pendingTransfer) { apiMessages.push({ role: 'system', content: `[系统强制指令] 检测到用户刚才给你发了转账(金额: ${pendingTransfer.meta?.amount})。你必须在本次回复中决定：\n1. 包含 [ACCEPT_TRANSFER] 表示收款。\n2. 包含 [REFUSE_TRANSFER] 表示退回。\n不要忽略这个操作。` }); }
+
+    // --- APPEND TAIL CONTEXT & ENFORCEMENT RULES (CLOSEST TO AI) ---
+    if (!useNovelLogic) {
+        let tailContent = '';
+        
+        // 1. Tail World Books (UI: "Front" -> Closest)
+        if (worldBookContextTail) {
+            tailContent += worldBookContextTail + "\n\n";
+        }
+
+        // 2. MAIN RULES (Tail) - Interpolated with Char Details
+        // HERE IS THE HARD RULES INJECTION (TAIL_RULES_CONFIG)
+        const tailRules = interpolatePrompt(TAIL_RULES_CONFIG, { 
+            ai_name: currentChar.name, 
+            user_mask_name: currentUserName, 
+            user_mask_description: currentUserDesc || '无详细描述', 
+            personality: currentChar.personality 
+        });
+        tailContent += "\n" + tailRules + "\n\n";
+
+        // 3. Time Awareness
+        if (currentChar.realTimeMode) {
+            tailContent += `[REAL WORLD TIME]: ${timeString} (${timeContext}). React if user action contradicts time.\n\n`;
+        }
+
+        // 4. Pending Transfer Action
+        if (pendingTransfer) {
+            tailContent += `[SYSTEM ACTION REQUIRED]: User sent transfer (${pendingTransfer.meta?.amount}). You MUST reply [ACCEPT_TRANSFER] or [REFUSE_TRANSFER].\n\n`;
+        }
+
+        // 5. TAIL ENFORCEMENT (The Final "Fix")
+        tailContent += TAIL_ENFORCEMENT_PROMPT;
+
+        apiMessages.push({ role: 'system', content: tailContent });
+    } else {
+        // Offline/Theater Logic
+        tailInjection = { role: 'system', content: `[SYSTEM REMINDER: OFFLINE MODE]\nFormat: Novel/Script style.\nRequirement: Mix dialogue and action descriptions naturally.\n[INSTRUCTION]: Wrap all spoken dialogue in [ ] brackets.\nIMPORTANT: Do NOT output the "(当前状态:...)" tag in your response.` };
+        // In Offline mode, we also append Tail WorldBooks (Front) here for consistency
+        if (worldBookContextTail) {
+             tailInjection.content = worldBookContextTail + "\n\n" + tailInjection.content;
+        }
+        apiMessages.push(tailInjection);
+    }
     
+    // DEBUG LOG SAVE
+    setDebugLogContent(JSON.stringify(apiMessages, null, 2));
+
     try {
         const rawResponse = await generateChatCompletion(apiMessages, settings);
         let cleanResponse = cleanMarkdown(rawResponse);
         
         // --- CLEAN RESPONSE: Remove hallucinated tags before showing ---
-        // Clean variations of the status tag that AI might generate at start
         cleanResponse = cleanResponse.replace(/^\(当前状态:[\s\S]*?\)(\s*##\s*正文)?\s*/i, ''); 
         cleanResponse = cleanResponse.replace(/^##\s*正文\s*/i, '');
-        cleanResponse = cleanResponse.replace(/（当前状态：.*?）/g, ''); // Safety for Chinese parens
+        cleanResponse = cleanResponse.replace(/（当前状态：.*?）/g, ''); 
 
         const messagesToAdd: Message[] = [];
         const messagesToRetract: { id: string, delay: number }[] = [];
@@ -845,7 +926,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
   const bindLongPress = (msgId: string) => ({ onContextMenu: (e: any) => { e.preventDefault(); setContextMenuMsgId(msgId); } });
   const handleDeleteMsg = () => { if (!contextMenuMsgId) return; if (viewMode === 'theater_room' && activeScenarioId) { onUpdateCharacter(prev => ({ ...prev, scenarios: prev.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: s.messages?.filter(m => m.id !== contextMenuMsgId) } : s) })); } else { onUpdateCharacter(prev => ({ ...prev, messages: prev.messages.filter(m => m.id !== contextMenuMsgId) })); } setContextMenuMsgId(null); };
   const handleRecallMsg = () => { if (!contextMenuMsgId) return; const updateLogic = (msgs: Message[]) => msgs.map(m => { if (m.id === contextMenuMsgId) { return { ...m, isRecalled: true, originalContent: m.content, content: '对方撤回了一条消息', osContent: undefined }; } return m; }); if (viewMode === 'theater_room' && activeScenarioId) { onUpdateCharacter(prev => ({ ...prev, scenarios: prev.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: updateLogic(s.messages || []) } : s) })); } else { onUpdateCharacter(prev => ({ ...prev, messages: updateLogic(prev.messages) })); } setContextMenuMsgId(null); };
-  const handleRegenerate = () => { if (!contextMenuMsgId) return; let targetList: Message[] = []; let isIsolated = false; if (viewMode === 'theater_room' && activeScenarioId) { targetList = activeScenario?.messages || []; isIsolated = true; } else { targetList = character.messages; } const targetIndex = targetList.findIndex(m => m.id === contextMenuMsgId); if (targetIndex === -1) return; let rewindIndex = targetIndex; while (rewindIndex >= 0 && targetList[rewindIndex].role === 'model') { rewindIndex--; } if (rewindIndex < 0) { setContextMenuMsgId(null); return; } const prevMessages = targetList.slice(0, rewindIndex + 1); let tempCharState = { ...character }; if (isIsolated) { onUpdateCharacter(prev => ({ ...prev, scenarios: prev.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: prevMessages } : s) })); tempCharState = { ...character, scenarios: character.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: prevMessages } : s) }; } else { onUpdateCharacter(prev => ({ ...prev, messages: prevMessages })); tempCharState = { ...character, messages: prevMessages }; } setContextMenuMsgId(null); setIsTyping(true); setGlobalGenerating(true); fetchAIReply(tempCharState).catch(e => { console.error(e); setIsTyping(false); setGlobalGenerating(false); }); };
+  const handleRegenerate = () => { if (!contextMenuMsgId) return; let targetList: Message[] = []; let isIsolated = false; if (viewMode === 'theater_room' && activeScenarioId) { targetList = activeScenario?.messages || []; isIsolated = true; } else { targetList = character.messages; } const targetIndex = targetList.findIndex(m => m.id === contextMenuMsgId); if (targetIndex === -1) return; let rewindIndex = targetIndex; while (rewindIndex >= 0 && targetList[rewindIndex].role === 'model') { rewindIndex--; } if (rewindIndex < 0) { setContextMenuMsgId(null); return; } const prevMessages = targetList.slice(0, rewindIndex + 1); let tempCharState = { ...character }; if (isIsolated) { onUpdateCharacter(prev => ({ ...prev, scenarios: prev.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: prevMessages } : s) })); tempCharState = { ...character, scenarios: character.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: prevMessages } : s) }; } else { onUpdateCharacter(prev => ({ ...prev, messages: prevMessages })); tempCharState = { ...character, messages: prevMessages }; } setContextMenuMsgId(null); setIsTyping(true); setGlobalGenerating(true); fetchAIReply(tempCharState, targetList[rewindIndex].content || '').catch(e => { console.error(e); setIsTyping(false); setGlobalGenerating(false); }); };
   const startEdit = () => { let targetList = (viewMode === 'theater_room' && activeScenarioId) ? activeScenario?.messages : character.messages; const msg = targetList?.find(m => m.id === contextMenuMsgId); if (msg) { setEditContent(msg.content); setEditingMsgId(contextMenuMsgId); } setContextMenuMsgId(null); };
   const confirmEdit = () => { if (!editingMsgId) return; const updateLogic = (msgs: Message[]) => msgs.map(m => { if (m.id === editingMsgId) return { ...m, content: editContent }; return m; }); if (viewMode === 'theater_room' && activeScenarioId) { onUpdateCharacter(prev => ({ ...prev, scenarios: prev.scenarios?.map(s => s.id === activeScenarioId ? { ...s, messages: updateLogic(s.messages || []) } : s) })); } else { onUpdateCharacter(prev => ({ ...prev, messages: updateLogic(prev.messages) })); } setEditingMsgId(null); };
   const handleQuoteMsg = () => { if (!contextMenuMsgId) return; const listToSearch = (viewMode === 'theater_room' && activeScenarioId) ? activeScenario?.messages : character.messages; const msg = listToSearch?.find(m => m.id === contextMenuMsgId); if (msg && !msg.isRecalled) { setQuotingMsg(msg); if (inputRef.current) inputRef.current.focus(); } setContextMenuMsgId(null); };
@@ -946,6 +1027,27 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
                 </div>
             </div>
         </div>
+      )}
+
+      {/* DEBUG LOG MODAL */}
+      {showDebugLog && (
+          <div className="absolute inset-0 z-[100] bg-black/80 flex items-center justify-center p-4 animate-fade-in" onClick={() => setShowDebugLog(false)}>
+              <div className="bg-[#1e1e1e] w-full h-[80%] max-w-lg rounded-xl flex flex-col shadow-2xl border border-gray-700" onClick={e => e.stopPropagation()}>
+                  <div className="p-4 border-b border-gray-700 flex justify-between items-center bg-[#252526] rounded-t-xl">
+                      <h3 className="text-stone-200 font-mono text-sm font-bold flex items-center gap-2"><i className="fas fa-bug text-red-500"></i> PROMPT DEBUGGER</h3>
+                      <button onClick={() => setShowDebugLog(false)} className="text-gray-400 hover:text-white"><i className="fas fa-times"></i></button>
+                  </div>
+                  <div className="flex-1 overflow-auto p-4">
+                      <pre className="text-[10px] font-mono text-green-400 whitespace-pre-wrap break-all leading-relaxed">
+                          {debugLogContent || "// No interaction yet. Send a message to see the prompt."}
+                      </pre>
+                  </div>
+                  <div className="p-3 bg-[#252526] border-t border-gray-700 rounded-b-xl flex justify-between items-center text-[10px] text-gray-500">
+                      <span>Total length: {debugLogContent.length} chars</span>
+                      <button onClick={() => { navigator.clipboard.writeText(debugLogContent); alert("Copied!"); }} className="text-blue-400 hover:text-blue-300">Copy to Clipboard</button>
+                  </div>
+              </div>
+          </div>
       )}
     </>
   );
@@ -1545,7 +1647,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
                  <button onClick={() => setShowCharSettings(true)} className="flex flex-col items-center gap-2 group"><div className="w-14 h-14 bg-stone-900 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-stone-200 group-active:scale-95 transition border border-stone-700 hover:bg-red-900"><i className="fas fa-user-cog text-xl"></i></div><span className="text-[10px] font-bold text-stone-600">设置</span></button>
                  <button onClick={() => setViewMode('offline')} className="flex flex-col items-center gap-2 group"><div className="w-14 h-14 bg-stone-900 text-white rounded-2xl flex items-center justify-center shadow-lg transition border border-stone-700 group-active:scale-95 hover:bg-red-900"><i className="fas fa-street-view text-xl"></i></div><span className="text-[10px] font-bold text-stone-600">线下模式</span></button>
                  <button onClick={() => setViewMode('theater_list')} className="flex flex-col items-center gap-2 group"><div className="w-14 h-14 bg-stone-900 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-stone-200 group-active:scale-95 transition border border-stone-700 hover:bg-red-900"><i className="fas fa-theater-masks text-xl"></i></div><span className="text-[10px] font-bold text-stone-600">小剧场</span></button>
-                 <button onClick={handleForceMoment} className="flex flex-col items-center gap-2 group"><div className="w-14 h-14 bg-stone-900 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-stone-200 group-active:scale-95 transition border border-stone-700 hover:bg-red-900"><i className="fas fa-camera-retro text-xl"></i></div><span className="text-[10px] font-bold text-stone-600">发圈</span></button>
+                 <button onClick={() => setShowDebugLog(true)} className="flex flex-col items-center gap-2 group"><div className="w-14 h-14 bg-stone-900 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-stone-200 group-active:scale-95 transition border border-stone-700 hover:bg-red-900"><i className="fas fa-bug text-xl"></i></div><span className="text-[10px] font-bold text-stone-600">调试日志</span></button>
             </div>
         )}
       </div>
@@ -1700,7 +1802,8 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({ character, settings, onBa
                                         }}
                                         className={`p-2 rounded-lg border text-xs font-bold cursor-pointer transition flex items-center justify-between ${isSelected ? 'bg-amber-50 border-amber-500 text-amber-900' : 'bg-white border-stone-200 text-stone-500 hover:border-amber-200'}`}
                                       >
-                                          <span className="truncate">{wb.title}</span>
+                                          <span className="truncate flex-1">{wb.title}</span>
+                                          {wb.position === 'back' && <span className="text-[9px] bg-red-100 text-red-500 px-1 rounded mr-1">后</span>}
                                           {isSelected && <i className="fas fa-check-circle text-amber-600"></i>}
                                       </div>
                                   );
